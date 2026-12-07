@@ -2,6 +2,7 @@ import os
 import sys
 
 import numpy as np
+import cv2
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
 from omegaconf import OmegaConf
@@ -120,6 +121,7 @@ fps                 = 24
 # ome graphics cards, such as v100, 2080ti, do not support torch.bfloat16
 weight_dtype            = torch.bfloat16
 control_video           = "asset/pose.mp4"
+control_mask_video_path = None  # Optional grayscale/binary control-mask video
 control_camera_txt      = None
 start_image             = None
 end_image               = None
@@ -343,6 +345,24 @@ with torch.no_grad():
         input_video, input_video_mask, _, _ = get_video_to_video_latent(control_video, video_length=video_length, sample_size=sample_size, fps=fps, ref_image=None)
         control_camera_video = None
 
+    control_mask_video = None
+    if control_mask_video_path is not None:
+        cap = cv2.VideoCapture(control_mask_video_path)
+        mask_frames = []
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gray = cv2.resize(gray, (sample_size[1], sample_size[0]), interpolation=cv2.INTER_NEAREST)
+            mask_frames.append(gray)
+        cap.release()
+        if not mask_frames:
+            raise ValueError(f"Could not read control mask video: {control_mask_video_path}")
+        frame_indices = np.linspace(0, len(mask_frames) - 1, video_length).round().astype(np.int64)
+        mask_array = np.stack([mask_frames[i] for i in frame_indices]).astype(np.float32) / 255.0
+        control_mask_video = torch.from_numpy(mask_array).unsqueeze(0).unsqueeze(0)
+
     sample = pipeline(
         prompt, 
         num_frames = video_length,
@@ -357,6 +377,7 @@ with torch.no_grad():
         mask_video   = inpaint_video_mask,
         control_video = input_video,
         control_camera_video = control_camera_video,
+        control_mask = control_mask_video,
         ref_image = ref_image,
         boundary = boundary,
         shift = shift,
