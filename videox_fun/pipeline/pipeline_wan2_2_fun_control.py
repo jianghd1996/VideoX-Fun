@@ -727,7 +727,10 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
                 
                 # Move to same device and dtype as control_video_latents
                 control_mask = control_mask.to(device=control_video_latents.device, dtype=control_video_latents.dtype)
-                
+                # Masks may arrive as uint8 0..255 or normalized 0..1.
+                if control_mask.numel() > 0 and control_mask.max() > 1:
+                    control_mask = control_mask / 255.0
+
                 # Repeat first frame 4 times to align with VAE temporal compression
                 control_mask = torch.concat(
                     [
