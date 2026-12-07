@@ -579,6 +579,42 @@ class MLPProj(torch.nn.Module):
 
 
 
+class ControlMaskAdapter(nn.Module):
+    """Encode control latents and packed control masks into control-latent channels."""
+
+    def __init__(self, control_channels=48, mask_channels=4, hidden_channels=192):
+        super().__init__()
+        in_channels = control_channels + mask_channels
+        self.conv1 = nn.Sequential(
+            nn.Conv3d(in_channels, hidden_channels, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+            nn.GroupNorm(24, hidden_channels),
+            nn.SiLU(),
+        )
+        self.conv2 = nn.Sequential(
+            nn.Conv3d(hidden_channels, hidden_channels, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+            nn.GroupNorm(24, hidden_channels),
+            nn.SiLU(),
+        )
+        self.conv3 = nn.Sequential(
+            nn.Conv3d(hidden_channels, 96, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+            nn.GroupNorm(12, 96),
+            nn.SiLU(),
+        )
+        self.conv4 = nn.Sequential(
+            nn.Conv3d(96, 96, kernel_size=(1, 3, 3), padding=(0, 1, 1)),
+            nn.GroupNorm(12, 96),
+            nn.SiLU(),
+        )
+        self.conv5 = nn.Conv3d(96, control_channels, kernel_size=(1, 1, 1))
+
+    def forward(self, control_and_mask):
+        x1 = self.conv1(control_and_mask)
+        x2 = self.conv2(x1) + x1
+        x3 = self.conv3(x2)
+        x4 = self.conv4(x3) + x3
+        return self.conv5(x4)
+
+
 class WanTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin):
     r"""
     Wan diffusion backbone supporting both text-to-video and image-to-video.
@@ -692,6 +728,12 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         # Embeddings
         self.patch_embedding = nn.Conv3d(
             in_dim, dim, kernel_size=patch_size, stride=patch_size)
+        # Control 48 + packed mask 4 -> encoded control 48. The packed mask is
+        # also kept as an explicit condition channel for the original 148-D input.
+        self.control_mask_adapter = ControlMaskAdapter(
+            control_channels=out_dim,
+            mask_channels=4,
+        )
         self.text_embedding = nn.Sequential(
             nn.Linear(text_dim, dim), nn.GELU(approximate='tanh'),
             nn.Linear(dim, dim))
@@ -900,6 +942,22 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         dtype = x.dtype
         if self.freqs.device != device and torch.device(type="meta") != device:
             self.freqs = self.freqs.to(device)
+
+        # For Wan2.2 5B Control, y is [control(48), packed mask(4), GT/ref(48)].
+        # Encode control+mask to 48 channels, while retaining mask+GT/ref for the
+        # original patch_embedding input: noise(48) + mask(4) + GT/ref(48) + control(48)=148.
+        if (
+            y is not None
+            and isinstance(y, torch.Tensor)
+            and y.ndim == 5
+            and x.ndim == 5
+            and x.shape[1] == self.out_dim
+            and y.shape[1] == 2 * self.out_dim + 4
+        ):
+            control = y[:, :self.out_dim]
+            packed_mask = y[:, self.out_dim:self.out_dim + 4]
+            encoded_control = self.control_mask_adapter(torch.cat([control, packed_mask], dim=1))
+            y = torch.cat([encoded_control, y[:, self.out_dim:]], dim=1)
 
         # Concatenate condition video to input (for I2V)
         if y is not None:
