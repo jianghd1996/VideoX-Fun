@@ -1124,42 +1124,19 @@ def main():
         transformer_additional_kwargs=OmegaConf.to_container(config['transformer_additional_kwargs']),
     ).to(weight_dtype)
 
-    # Expand patch_embedding input channels by 4 for control mask
-    # Get current in_dim from the loaded model
-    current_in_dim = transformer3d.patch_embedding.in_channels
-    new_in_dim = current_in_dim + 4  # +4 for control mask (same as inpaint mask)
-    
-    # Create new patch_embedding with expanded input channels
-    old_patch_embedding = transformer3d.patch_embedding
-    new_patch_embedding = torch.nn.Conv3d(
-        new_in_dim,
-        old_patch_embedding.out_channels,
-        kernel_size=old_patch_embedding.kernel_size,
-        stride=old_patch_embedding.stride,
-        padding=old_patch_embedding.padding,
-        bias=old_patch_embedding.bias is not None
-    ).to(device=old_patch_embedding.weight.device, dtype=old_patch_embedding.weight.dtype)
-    
-    # Copy old weights, zero initialize new channels
-    with torch.no_grad():
-        new_patch_embedding.weight[:, :current_in_dim] = old_patch_embedding.weight
-        new_patch_embedding.weight[:, current_in_dim:] = 0  # Zero init new channels
-        if old_patch_embedding.bias is not None:
-            new_patch_embedding.bias.copy_(old_patch_embedding.bias)
-    
-    transformer3d.patch_embedding = new_patch_embedding
-    transformer3d.in_dim = new_in_dim
-    
-    logging.info(f"Expanded patch_embedding in_channels: {current_in_dim} -> {new_in_dim} (+4 for control mask)")
+    # The pretrained Control config already has in_dim=148:
+    # noise(48) + packed mask(4) + GT/ref(48) + control(48).
+    # Keep patch_embedding unchanged; the new adapter replaces control+mask
+    # with 48 control channels while the packed mask remains in the input.
+
 
     # Freeze vae and text_encoder and set transformer3d to trainable
     vae.requires_grad_(False)
     text_encoder.requires_grad_(False)
     transformer3d.requires_grad_(False)
-    
-    # Make patch_embedding trainable (new +4 channels need to learn from zero init)
-    for param in transformer3d.patch_embedding.parameters():
-        param.requires_grad_(True)
+
+    # Train only the new control+mask adapter alongside the selected LoRA/network.
+    transformer3d.control_mask_adapter.requires_grad_(True)
 
     # Lora will work with this...
     if args.use_peft_lora:
@@ -1223,6 +1200,11 @@ def main():
                         for key in accelerate_state_dict:
                             if "network" in key:
                                 network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key].to(weight_dtype)
+                    unwrapped_model = accelerator.unwrap_model(models[-1])
+                    network_state_dict.update({
+                        f"control_mask_adapter.{k}": v.detach().cpu()
+                        for k, v in unwrapped_model.control_mask_adapter.state_dict().items()
+                    })
                     save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt"})
 
                     with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
@@ -1250,6 +1232,11 @@ def main():
                         for key in accelerate_state_dict:
                             if "network" in key:
                                 network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key].to(weight_dtype)
+                    unwrapped_model = accelerator.unwrap_model(models[-1])
+                    network_state_dict.update({
+                        f"control_mask_adapter.{k}": v.detach().cpu()
+                        for k, v in unwrapped_model.control_mask_adapter.state_dict().items()
+                    })
                     save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt"})
 
                     if not args.use_deepspeed:
@@ -1313,11 +1300,13 @@ def main():
         logging.info("Add network parameters")
         trainable_params = list(filter(lambda p: p.requires_grad, network.parameters()))
         trainable_params_optim = network.prepare_optimizer_params(args.learning_rate / 2, args.learning_rate, args.learning_rate)
-        # Add patch_embedding params (not part of kohya network)
-        patch_embedding_params = list(filter(lambda p: p.requires_grad, transformer3d.patch_embedding.parameters()))
-        trainable_params.extend(patch_embedding_params)
-        trainable_params_optim.append({'params': patch_embedding_params, 'lr': args.learning_rate})
-        logging.info(f"Added {len(patch_embedding_params)} patch_embedding parameters for training")
+        # The control-mask adapter is outside the LoRA network and must be optimized directly.
+        control_mask_adapter_params = list(
+            filter(lambda p: p.requires_grad, transformer3d.control_mask_adapter.parameters())
+        )
+        trainable_params.extend(control_mask_adapter_params)
+        trainable_params_optim.append({'params': control_mask_adapter_params, 'lr': args.learning_rate})
+        logging.info(f"Added {len(control_mask_adapter_params)} control-mask adapter parameters")
 
     if args.use_came:
         optimizer = optimizer_cls(
@@ -2204,6 +2193,9 @@ def main():
                         
                         # Process control mask the same way as inpaint mask (4 channels)
                         control_mask = batch["control_mask"].to(accelerator.device, dtype=weight_dtype)  # [B, F, 1, H, W]
+                        # Dataset masks may be uint8 0..255; use binary values in [0, 1].
+                        if control_mask.numel() > 0 and control_mask.max() > 1:
+                            control_mask = control_mask / 255.0
                         control_mask = rearrange(control_mask, "b f c h w -> b c f h w")  # [B, 1, F, H, W]
                         # Repeat first frame 4 times to align with VAE temporal compression
                         control_mask = torch.concat(
@@ -2496,16 +2488,16 @@ def main():
                                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                                 network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(transformer3d))
                                 # Include patch_embedding weights
-                                for k, v in accelerator.unwrap_model(transformer3d).patch_embedding.state_dict().items():
-                                    network_state_dict[f"patch_embedding.{k}"] = v
+                                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                                    network_state_dict[f"control_mask_adapter.{k}"] = v
                                 save_model(safetensor_save_path, network_state_dict)
                                 logger.info(f"Saved safetensor to {safetensor_save_path}")
                             else:
                                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                                 network_state_dict = accelerator.unwrap_model(network).state_dict()
                                 # Include patch_embedding weights
-                                for k, v in accelerator.unwrap_model(transformer3d).patch_embedding.state_dict().items():
-                                    network_state_dict[f"patch_embedding.{k}"] = v
+                                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                                    network_state_dict[f"control_mask_adapter.{k}"] = v
                                 save_model(safetensor_save_path, network_state_dict)
                                 logger.info(f"Saved safetensor to {safetensor_save_path}")
                         else:
@@ -2560,16 +2552,16 @@ def main():
                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                 network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(transformer3d))
                 # Include patch_embedding weights
-                for k, v in accelerator.unwrap_model(transformer3d).patch_embedding.state_dict().items():
-                    network_state_dict[f"patch_embedding.{k}"] = v
+                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                    network_state_dict[f"control_mask_adapter.{k}"] = v
                 save_model(safetensor_save_path, network_state_dict)
                 logger.info(f"Saved safetensor to {safetensor_save_path}")
             else:
                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                 network_state_dict = accelerator.unwrap_model(network).state_dict()
                 # Include patch_embedding weights
-                for k, v in accelerator.unwrap_model(transformer3d).patch_embedding.state_dict().items():
-                    network_state_dict[f"patch_embedding.{k}"] = v
+                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                    network_state_dict[f"control_mask_adapter.{k}"] = v
                 save_model(safetensor_save_path, network_state_dict)
                 logger.info(f"Saved safetensor to {safetensor_save_path}")
         else:
