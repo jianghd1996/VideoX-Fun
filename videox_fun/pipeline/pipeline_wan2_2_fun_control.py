@@ -912,7 +912,11 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
                 # compute the previous noisy sample x_t -> x_t-1
                 latents = self.scheduler.step(noise_pred, t, latents, **extra_step_kwargs, return_dict=False)[0]
 
-                if self.vae.spatial_compression_ratio >= 16 and not mask[:, :, 0, :, :].any():
+                if (
+                    init_video is not None
+                    and self.vae.config.spatial_compression_ratio >= 16
+                    and not mask[:, :, 0, :, :].any()
+                ):
                     latents = (1 - mask) * masked_video_latents + mask * latents
 
                 if callback_on_step_end is not None:
