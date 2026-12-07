@@ -1,6 +1,6 @@
 export MODEL_NAME="/mnt/DataPart/jianghongda/VideoX-Fun/models/Diffusion_Transformer/Wan2.2-Fun-5B-Control"
 export DATASET_NAME="/mnt/DataPart/jianghongda/dataset/livephoto"
-export DATASET_META_NAME="/mnt/DataPart/jianghongda/VideoX-Fun-dev/VideoX-Fun-mask/datasets/dataset_single.json"
+export DATASET_META_NAME="/mnt/DataPart/jianghongda/VideoX-Fun-dev/VideoX-Fun-Control-mask-adapter/datasets"
 export TOKENIZERS_PARALLELISM=false
 NCCL_DEBUG=INFO
 
