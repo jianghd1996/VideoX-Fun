@@ -1144,6 +1144,9 @@ def main():
                           inject_adapter_in_model)
         lora_config = LoraConfig(r=args.rank, lora_alpha=args.network_alpha, target_modules=args.target_name.split(","))
         transformer3d = inject_adapter_in_model(lora_config, transformer3d)
+        # PEFT freezes the base model while enabling LoRA weights; re-enable the
+        # separate control-mask adapter so it is trained alongside LoRA.
+        transformer3d.control_mask_adapter.requires_grad_(True)
 
         network = None
     else:
