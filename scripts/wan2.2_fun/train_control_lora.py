@@ -338,9 +338,10 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                 first_frame_pil = Image.fromarray(first_frame_rgb).resize((target_w, target_h))
                 last_frame_pil = Image.fromarray(last_frame_rgb).resize((target_w, target_h))
 
-                inpaint_video, inpaint_video_mask, clip_image = get_image_to_video_latent(
-                    [first_frame_pil], [last_frame_pil], video_length=video_length, sample_size=[target_h, target_w]
-                )
+                # Validation must mirror the training control_ref path: pass a
+                # single reference frame through the 48-channel ref condition,
+                # rather than the inpaint path (mask 4 + video latent 48).
+                validation_ref_image = get_image_latent(first_frame_pil, sample_size=[target_h, target_w])
 
                 input_video, input_video_mask, _, _ = get_video_to_video_latent(
                     control_video_full_path, video_length=video_length, sample_size=[target_h, target_w]
@@ -390,8 +391,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                     generator   = generator,
                     control_video   = input_video,
                     control_mask    = control_mask_for_pipeline,
-                    video           = inpaint_video,
-                    mask_video      = inpaint_video_mask,
+                    start_image     = validation_ref_image,
+                    ref_image       = validation_ref_image,
                     num_inference_steps = 8,
                     guidance_scale      = 4.5,
                     boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900)
@@ -2384,7 +2385,7 @@ def main():
                     target_shape[1]
                 )
 
-                if spatial_compression_ratio >= 16:
+                if spatial_compression_ratio >= 16 and args.add_inpaint_info:
                     mask_conditions_bs = mask_conditions.size()[0]
                     mask_conditions[:, :, 1:, :, :] = 1
                     if not mask_conditions[:, :, 0, :, :].any():
