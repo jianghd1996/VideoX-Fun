@@ -38,7 +38,6 @@ accelerate launch --gpu-ids 2,3 --num_processes=2 --mixed_precision="bf16" --mai
   --uniform_sampling \
   --train_mode="control_ref" \
   --control_ref_image="random" \
-  --add_inpaint_info \
   --add_full_ref_image_in_self_attention \
   --boundary_type="full" \
   --rank=64 \
