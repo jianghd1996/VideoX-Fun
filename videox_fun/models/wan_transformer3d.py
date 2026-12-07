@@ -943,16 +943,18 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         if self.freqs.device != device and torch.device(type="meta") != device:
             self.freqs = self.freqs.to(device)
 
-        # For Wan2.2 5B Control, y is [control(48), packed mask(4), GT/ref(48)].
-        # Encode control+mask to 48 channels, while retaining mask+GT/ref for the
-        # original patch_embedding input: noise(48) + mask(4) + GT/ref(48) + control(48)=148.
+        # For Wan2.2 5B Control, y contains control(48), control mask(4),
+        # reference/inpaint condition channels. Encode only the first control
+        # mask with the control latent, while preserving subsequent conditions.
+        # The 148-D Control config expects noise(48) + packed control mask(4)
+        # + ref/inpaint latent(48) + encoded control(48).
         if (
             y is not None
             and isinstance(y, torch.Tensor)
             and y.ndim == 5
             and x.ndim == 5
             and x.shape[1] == self.out_dim
-            and y.shape[1] == 2 * self.out_dim + 4
+            and y.shape[1] >= self.out_dim + 4
         ):
             control = y[:, :self.out_dim]
             packed_mask = y[:, self.out_dim:self.out_dim + 4]
