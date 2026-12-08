@@ -287,35 +287,14 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                     logger.warning(f"Control video not found: {control_video_full_path}, retrying...")
                     continue
 
-                # Decide temporal reversal (50% probability)
+                # Reverse the sampled validation clip with 50% probability.
                 do_reverse = random.random() < 0.5
+                logger.info(
+                    f"Validation sample {sampled_count+1}/{num_samples}: idx={data_idx}, "
+                    f"temporal {'REVERSED' if do_reverse else 'normal'}"
+                )
 
-                gt_cap = cv2.VideoCapture(gt_video_full_path)
-                gt_total_frames = int(gt_cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                gt_width = int(gt_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                gt_height = int(gt_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-                gt_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                ret_first, first_frame = gt_cap.read()
-                gt_cap.set(cv2.CAP_PROP_POS_FRAMES, gt_total_frames - 1)
-                ret_last, last_frame = gt_cap.read()
-                gt_cap.release()
-
-                if not ret_first or not ret_last:
-                    logger.warning(f"Failed to read first/last frames from {gt_video_full_path}, retrying...")
-                    continue
-
-                first_frame_rgb = cv2.cvtColor(first_frame, cv2.COLOR_BGR2RGB)
-                last_frame_rgb = cv2.cvtColor(last_frame, cv2.COLOR_BGR2RGB)
-
-                # If reversing, swap first and last frames
-                if do_reverse:
-                    first_frame_rgb, last_frame_rgb = last_frame_rgb, first_frame_rgb
-                    logger.info(f"Validation sample {sampled_count+1}/{num_samples}: idx={data_idx}, temporal REVERSED")
-                else:
-                    logger.info(f"Validation sample {sampled_count+1}/{num_samples}: idx={data_idx}, temporal normal")
-
-                # Read control video dimensions to compute target_w (ensures control and inpaint latent shapes match)
+                # Read control-video dimensions to compute the common output size.
                 ctrl_cap = cv2.VideoCapture(control_video_full_path)
                 ctrl_width = int(ctrl_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                 ctrl_height = int(ctrl_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -335,52 +314,97 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                 target_h = target_h - (target_h % height_multiple)
                 target_w = target_w - (target_w % width_multiple)
 
-                first_frame_pil = Image.fromarray(first_frame_rgb).resize((target_w, target_h))
-                last_frame_pil = Image.fromarray(last_frame_rgb).resize((target_w, target_h))
+                # Use the same timestamps for GT, control, and mask. This keeps
+                # their first/last frames aligned even when source frame counts differ.
+                validation_paths = [gt_video_full_path, control_video_full_path]
+                has_mask_video = bool(mask_video_full_path and os.path.exists(mask_video_full_path))
+                if has_mask_video:
+                    validation_paths.append(mask_video_full_path)
 
-                # Validation must mirror the training control_ref path: pass a
-                # single reference frame through the 48-channel ref condition,
-                # rather than the inpaint path (mask 4 + video latent 48).
-                validation_ref_image = get_image_latent(first_frame_pil, sample_size=[target_h, target_w])
+                frame_counts = []
+                frame_rates = []
+                for validation_path in validation_paths:
+                    cap = cv2.VideoCapture(validation_path)
+                    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    frame_rate = float(cap.get(cv2.CAP_PROP_FPS))
+                    cap.release()
+                    if frame_count < 1:
+                        logger.warning(f"No readable frames in {validation_path}, retrying...")
+                        frame_counts = []
+                        break
+                    frame_counts.append(frame_count)
+                    frame_rates.append(frame_rate if frame_rate > 0 else 1.0)
+                if not frame_counts:
+                    continue
 
-                input_video, input_video_mask, _, _ = get_video_to_video_latent(
-                    control_video_full_path, video_length=video_length, sample_size=[target_h, target_w]
+                common_duration = min(
+                    (count - 1) / rate for count, rate in zip(frame_counts, frame_rates)
                 )
+                sample_times = np.linspace(0.0, common_duration, video_length)
+                sampled_indices = [
+                    np.clip(np.rint(sample_times * rate).astype(np.int64), 0, count - 1)
+                    for count, rate in zip(frame_counts, frame_rates)
+                ]
 
-                # Reverse control video if needed
-                if do_reverse:
-                    input_video = torch.flip(input_video, [2])
-
-                # Load mask from external mask video file
-                if mask_video_full_path and os.path.exists(mask_video_full_path):
-                    mask_cap = cv2.VideoCapture(mask_video_full_path)
-                    mask_frames = []
-                    while True:
-                        ret, frame = mask_cap.read()
+                def read_sampled_video(validation_path, indices, is_mask=False):
+                    cap = cv2.VideoCapture(validation_path)
+                    frames = []
+                    for frame_index in indices:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
+                        ret, frame = cap.read()
                         if not ret:
-                            break
-                        # Convert to grayscale: take max channel as mask value
-                        mask_gray = frame.max(axis=-1)  # [H, W]
-                        mask_frames.append(mask_gray)
-                    mask_cap.release()
-                    mask_frames = np.stack(mask_frames)  # [F, H, W]
-                    # Resize to match target dimensions
-                    mask_tensor = torch.from_numpy(mask_frames).float().div_(255.0).unsqueeze(0).unsqueeze(0)  # [1, 1, F, H, W]
-                    mask_tensor = F.interpolate(mask_tensor, size=(video_length, target_h, target_w), mode='trilinear', align_corners=False)
-                    control_mask_video_3ch = mask_tensor.expand(-1, 3, -1, -1, -1)  # [1, 3, F, H, W]
+                            cap.release()
+                            return None
+                        if is_mask:
+                            frame = frame.max(axis=-1)
+                            frame = cv2.resize(
+                                frame, (target_w, target_h), interpolation=cv2.INTER_NEAREST
+                            )
+                            frames.append(frame)
+                        else:
+                            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                            frame = cv2.resize(
+                                frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR
+                            )
+                            frames.append(frame)
+                    cap.release()
+                    return np.stack(frames)
+
+                gt_frames = read_sampled_video(validation_paths[0], sampled_indices[0])
+                control_frames = read_sampled_video(validation_paths[1], sampled_indices[1])
+                mask_frames = (
+                    read_sampled_video(validation_paths[2], sampled_indices[2], is_mask=True)
+                    if has_mask_video else None
+                )
+                if gt_frames is None or control_frames is None or (has_mask_video and mask_frames is None):
+                    logger.warning(f"Failed to sample aligned validation frames for idx={data_idx}, retrying...")
+                    continue
+
+                gt_video_for_concat = (
+                    torch.from_numpy(gt_frames).permute(3, 0, 1, 2).unsqueeze(0).float() / 255.0
+                )
+                control_video_for_concat = (
+                    torch.from_numpy(control_frames).permute(3, 0, 1, 2).unsqueeze(0).float() / 255.0
+                )
+                if mask_frames is not None:
+                    mask_tensor = torch.from_numpy(mask_frames).unsqueeze(0).unsqueeze(0).float() / 255.0
+                    control_mask_video_3ch = mask_tensor.expand(-1, 3, -1, -1, -1)
                 else:
-                    # Fallback: use ones (no mask)
                     control_mask_video_3ch = torch.ones(1, 3, video_length, target_h, target_w)
 
-                # Reverse mask if needed
                 if do_reverse:
+                    gt_video_for_concat = torch.flip(gt_video_for_concat, [2])
+                    control_video_for_concat = torch.flip(control_video_for_concat, [2])
                     control_mask_video_3ch = torch.flip(control_mask_video_3ch, [2])
 
-                control_mask_video_3ch = control_mask_video_3ch.to(input_video.device, dtype=input_video.dtype)
-
-                # Prepare control_mask for pipeline (same format as training)
-                # control_mask_video_3ch is [1, 3, F, H, W], need to convert to [1, 1, F, H, W] for pipeline
-                control_mask_for_pipeline = control_mask_video_3ch[:, 0:1]  # Take first channel as mask
+                # Use the exact first GT frame from this aligned (and possibly reversed)
+                # validation clip for both reference-conditioning paths.
+                validation_ref_image = gt_video_for_concat[:, :, :1].clone()
+                input_video = control_video_for_concat
+                control_mask_video_3ch = control_mask_video_3ch.to(
+                    input_video.device, dtype=input_video.dtype
+                )
+                control_mask_for_pipeline = control_mask_video_3ch[:, 0:1]
                 
                 sample = pipeline(
                     text, 
@@ -397,18 +421,6 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                     guidance_scale      = 4.5,
                     boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900)
                 ).videos
-
-                gt_video_for_concat, _, _, _ = get_video_to_video_latent(
-                    gt_video_full_path, video_length=video_length, sample_size=[target_h, target_w]
-                )
-                control_video_for_concat, _, _, _ = get_video_to_video_latent(
-                    control_video_full_path, video_length=video_length, sample_size=[target_h, target_w]
-                )
-
-                # Reverse GT and control videos for concat if needed
-                if do_reverse:
-                    gt_video_for_concat = torch.flip(gt_video_for_concat, [2])
-                    control_video_for_concat = torch.flip(control_video_for_concat, [2])
 
                 gt_video_for_concat = gt_video_for_concat.to(sample.device, dtype=sample.dtype)
                 control_video_for_concat = control_video_for_concat.to(sample.device, dtype=sample.dtype)
