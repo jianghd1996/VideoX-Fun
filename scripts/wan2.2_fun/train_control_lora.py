@@ -2260,6 +2260,9 @@ def main():
 
                         ref_latents_conv_in = torch.zeros_like(latents).to(ref_latents.device, ref_latents.dtype)
                         ref_latents_conv_in[:, :, :1] = ref_latents
+                        # GT condition availability, independent of control coverage.
+                        gt_condition_mask = torch.zeros_like(latents[:, :4])
+                        gt_condition_mask[:, :, :1] = 1
                         for bs_index in range(ref_latents.size()[0]):
                             if rng is None:
                                 zero_init_ref_latents_conv_in = np.random.choice([0, 1], p = [0.90, 0.10])
@@ -2268,6 +2271,7 @@ def main():
 
                             if clip_idx[bs_index] != 0 or (zero_init_ref_latents_conv_in and latents.size()[1] != 1):
                                 ref_latents_conv_in[bs_index, :, :1] = ref_latents_conv_in[bs_index, :, :1] * 0
+                                gt_condition_mask[bs_index, :, :1] = 0
 
                             if args.add_full_ref_image_in_self_attention:
                                 if rng is None:
@@ -2314,7 +2318,7 @@ def main():
                             control_latents = inpaint_latents
                     else:
                         if inpaint_latents is None:
-                            control_latents = torch.cat([control_latents, ref_latents_conv_in], dim = 1)
+                            control_latents = torch.cat([control_latents, gt_condition_mask, ref_latents_conv_in], dim = 1)
                         else:
                             control_latents = torch.cat([control_latents, inpaint_latents], dim = 1)
                                 
