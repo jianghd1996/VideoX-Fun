@@ -777,10 +777,13 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
             )[1]
 
             start_image_latentes_conv_in = torch.zeros_like(latents)
-            if latents.size()[2] != 1:
-                start_image_latentes_conv_in[:, :, :1] = start_image_latentes
+            start_image_latentes_conv_in[:, :, :1] = start_image_latentes
         else:
             start_image_latentes_conv_in = torch.zeros_like(latents)
+
+        gt_condition_mask = torch.zeros_like(latents[:, :4])
+        if start_image is not None:
+            gt_condition_mask[:, :, :1] = 1
 
         if self.transformer.config.get("add_ref_conv", False):
             if ref_image is not None:
@@ -856,7 +859,9 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
                         torch.cat([start_image_latentes_conv_in] * 2) if do_classifier_free_guidance else start_image_latentes_conv_in
                     ).to(device, weight_dtype)
                     control_latents_input = start_image_latentes_conv_in_input if control_latents_input is None else \
-                        torch.cat([control_latents_input, start_image_latentes_conv_in_input], dim = 1)
+                        torch.cat([control_latents_input,
+                                    torch.cat([gt_condition_mask] * 2) if do_classifier_free_guidance else gt_condition_mask,
+                                    start_image_latentes_conv_in_input], dim = 1)
 
                 if ref_image_latentes is not None:
                     full_ref = (
