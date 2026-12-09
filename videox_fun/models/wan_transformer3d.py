@@ -728,8 +728,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         # Embeddings
         self.patch_embedding = nn.Conv3d(
             in_dim, dim, kernel_size=patch_size, stride=patch_size)
-        # Control 48 + packed mask 4 -> encoded control 48. The packed mask is
-        # also kept as an explicit condition channel for the original 148-D input.
+        # Control coverage is consumed only by the adapter (48 + 4 -> 48).
         self.control_mask_adapter = ControlMaskAdapter(
             control_channels=out_dim,
             mask_channels=4,
@@ -943,21 +942,20 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         if self.freqs.device != device and torch.device(type="meta") != device:
             self.freqs = self.freqs.to(device)
 
-        # For Wan2.2 5B Control, y is [control(48), packed mask(4), GT/ref(48)].
-        # Encode control+mask to 48 channels, while retaining mask+GT/ref for the
-        # original patch_embedding input: noise(48) + mask(4) + GT/ref(48) + control(48)=148.
+        # y: control(48), coverage(4), GT availability(4), GT condition(48).
+        # Consume coverage in the adapter; patch_embedding receives 148 channels.
         if (
             y is not None
             and isinstance(y, torch.Tensor)
             and y.ndim == 5
             and x.ndim == 5
             and x.shape[1] == self.out_dim
-            and y.shape[1] == 2 * self.out_dim + 4
+            and y.shape[1] == 2 * self.out_dim + 8
         ):
             control = y[:, :self.out_dim]
             packed_mask = y[:, self.out_dim:self.out_dim + 4]
             encoded_control = self.control_mask_adapter(torch.cat([control, packed_mask], dim=1))
-            y = torch.cat([encoded_control, y[:, self.out_dim:]], dim=1)
+            y = torch.cat([encoded_control, y[:, self.out_dim + 4:]], dim=1)
 
         # Concatenate condition video to input (for I2V)
         if y is not None:
