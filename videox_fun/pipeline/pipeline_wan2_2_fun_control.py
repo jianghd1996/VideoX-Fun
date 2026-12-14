@@ -22,6 +22,8 @@ from transformers import T5Tokenizer
 
 from ..models import (AutoencoderKLWan, AutoTokenizer,
                       Wan2_2Transformer3DModel, WanT5EncoderModel)
+from ..utils.control_mask_conditioning import (
+    make_endpoint_condition, merge_direct_control_condition)
 from ..utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
                                 get_sampling_sigmas)
 from ..utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
@@ -537,6 +539,7 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
         boundary: float = 0.875,
         comfyui_progressbar: bool = False,
         shift: int = 5,
+        control_mask_gt_endpoints: bool = False,
     ) -> Union[WanPipelineOutput, Tuple]:
         """
         Function invoked when calling the pipeline for generation.
@@ -551,6 +554,15 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
         if isinstance(callback_on_step_end, (PipelineCallback, MultiPipelineCallbacks)):
             callback_on_step_end_tensor_inputs = callback_on_step_end.tensor_inputs
         num_videos_per_prompt = 1
+        if control_mask_gt_endpoints:
+            if video is None or mask_video is None or control_video is None or control_mask is None:
+                raise ValueError("Endpoint experiment requires video, endpoint mask_video, control_video and coverage control_mask")
+            if start_image is not None or ref_image is not None or control_camera_video is not None:
+                raise ValueError("Endpoint experiment uses video conditioning without separate image/camera branches")
+            if self.transformer.config.in_dim != 148 or self.transformer.config.out_dim != 48:
+                raise ValueError("Endpoint experiment requires Wan2.2-5B-Control (148 input / 48 output)")
+            if video.shape[2] != num_frames or control_video.shape[2] != num_frames:
+                raise ValueError("GT and control videos must match num_frames")
 
         # 1. Check inputs. Raise error if not correct
         self.check_inputs(
@@ -656,7 +668,12 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
                 mask_condition = mask_condition.to(dtype=torch.float32)
                 mask_condition = rearrange(mask_condition, "(b f) c h w -> b c f h w", f=video_length)
 
-                masked_video = init_video * (torch.tile(mask_condition, [1, 3, 1, 1, 1]) < 0.5)
+                if control_mask_gt_endpoints:
+                    masked_video, endpoint_mask = make_endpoint_condition(init_video)
+                    if not torch.equal(mask_condition, endpoint_mask):
+                        raise ValueError("Endpoint mask must keep exactly first/last frames known (0), interior generated (255)")
+                else:
+                    masked_video = init_video * (torch.tile(mask_condition, [1, 3, 1, 1, 1]) < 0.5)
                 _, masked_video_latents = self.prepare_mask_latents(
                     None,
                     masked_video,
@@ -785,7 +802,10 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
         if start_image is not None:
             gt_condition_mask[:, :, :1] = 1
 
-        if self.transformer.config.get("add_ref_conv", False):
+        if control_mask_gt_endpoints:
+            # No extra reference-token prefix: match endpoint-only training.
+            ref_image_latentes = None
+        elif self.transformer.config.get("add_ref_conv", False):
             if ref_image is not None:
                 video_length = ref_image.shape[2]
                 ref_image = self.image_processor.preprocess(rearrange(ref_image, "b c f h w -> (b f) c h w"), height=height, width=width) 
@@ -851,9 +871,16 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
                     masked_video_latents_input = (
                         torch.cat([masked_video_latents] * 2) if do_classifier_free_guidance else masked_video_latents
                     )
-                    y = torch.cat([mask_input, masked_video_latents_input], dim=1).to(device, weight_dtype) 
-                    control_latents_input = y if control_latents_input is None else \
-                        torch.cat([control_latents_input, y], dim = 1)
+                    if control_mask_gt_endpoints:
+                        # Coverage4 replaces the GT mask4 in this experiment.
+                        # y100 bypasses the model's y104 CNN adapter path.
+                        control_latents_input = merge_direct_control_condition(
+                            control_latents_input, masked_video_latents_input
+                        ).to(device, weight_dtype)
+                    else:
+                        y = torch.cat([mask_input, masked_video_latents_input], dim=1).to(device, weight_dtype)
+                        control_latents_input = y if control_latents_input is None else \
+                            torch.cat([control_latents_input, y], dim = 1)
                 else:
                     start_image_latentes_conv_in_input = (
                         torch.cat([start_image_latentes_conv_in] * 2) if do_classifier_free_guidance else start_image_latentes_conv_in
@@ -952,3 +979,4 @@ class Wan2_2FunControlPipeline(DiffusionPipeline):
             return video
 
         return WanPipelineOutput(videos=video)
+

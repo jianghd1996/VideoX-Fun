@@ -73,6 +73,8 @@ from videox_fun.models import (AutoencoderKLWan, AutoencoderKLWan3_8,
                                CLIPModel, Wan2_2Transformer3DModel,
                                WanT5EncoderModel)
 from videox_fun.pipeline import Wan2_2FunControlPipeline
+from videox_fun.utils.control_mask_conditioning import (
+    make_endpoint_condition, merge_direct_control_condition)
 from videox_fun.utils.discrete_sampler import DiscreteSampling
 from videox_fun.utils.lora_utils import (create_network, merge_lora,
                                          unmerge_lora)
@@ -431,6 +433,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                     control_mask    = control_mask_for_pipeline,
                     video           = inpaint_video,
                     mask_video      = inpaint_video_mask,
+                    control_mask_gt_endpoints = args.control_mask_gt_endpoints,
                     num_inference_steps = 8,
                     guidance_scale      = 4.5,
                     boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900)
@@ -972,7 +975,16 @@ def parse_args():
         help=("The module is trained in loras. "),
     )
 
+    parser.add_argument(
+        "--control_mask_gt_endpoints", action="store_true",
+        help="Direct control48 + coverage4 + full-video VAE GT endpoints48; no CNN adapter.",
+    )
     args = parser.parse_args()
+    if args.control_mask_gt_endpoints:
+        if args.train_mode != "control_ref" or not args.add_inpaint_info:
+            parser.error("--control_mask_gt_endpoints requires control_ref and --add_inpaint_info")
+        if args.add_full_ref_image_in_self_attention:
+            parser.error("Endpoint experiment uses GT video conditioning without extra reference tokens")
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
     if env_local_rank != -1 and env_local_rank != args.local_rank:
         args.local_rank = env_local_rank
@@ -1151,10 +1163,12 @@ def main():
         transformer_additional_kwargs=OmegaConf.to_container(config['transformer_additional_kwargs']),
     ).to(weight_dtype)
 
-    # The pretrained Control config already has in_dim=148:
-    # noise(48) + packed mask(4) + GT/ref(48) + control(48).
-    # Keep patch_embedding unchanged; the new adapter replaces control+mask
-    # with 48 control channels while the packed mask remains in the input.
+    # Direct endpoint experiment: noise48 + control48 + coverage4 + GT48 = 148.
+    # Its y has 100 channels, bypassing the model's 104-channel CNN adapter path.
+    if args.control_mask_gt_endpoints:
+        if transformer3d.patch_embedding.in_channels != 148 or transformer3d.config.out_dim != 48:
+            raise ValueError("Endpoint experiment requires Wan2.2-5B-Control (in_dim=148, out_dim=48)")
+        logger.info("Endpoint experiment: direct control48 + coverage4 + GT endpoints48; LoRA only")
 
 
     # Freeze vae and text_encoder and set transformer3d to trainable
@@ -1162,8 +1176,9 @@ def main():
     text_encoder.requires_grad_(False)
     transformer3d.requires_grad_(False)
 
-    # Train only the new control+mask adapter alongside the selected LoRA/network.
-    transformer3d.control_mask_adapter.requires_grad_(True)
+    # The endpoint experiment bypasses and freezes the CNN adapter.
+    if not args.control_mask_gt_endpoints:
+        transformer3d.control_mask_adapter.requires_grad_(True)
 
     # Lora will work with this...
     if args.use_peft_lora:
@@ -1171,9 +1186,9 @@ def main():
                           inject_adapter_in_model)
         lora_config = LoraConfig(r=args.rank, lora_alpha=args.network_alpha, target_modules=args.target_name.split(","))
         transformer3d = inject_adapter_in_model(lora_config, transformer3d)
-        # PEFT freezes the base model while enabling LoRA weights; re-enable the
-        # separate control-mask adapter so it is trained alongside LoRA.
-        transformer3d.control_mask_adapter.requires_grad_(True)
+        if not args.control_mask_gt_endpoints:
+            # PEFT freezes base weights, so explicitly re-enable the CNN adapter.
+            transformer3d.control_mask_adapter.requires_grad_(True)
 
         network = None
     else:
@@ -1230,11 +1245,12 @@ def main():
                         for key in accelerate_state_dict:
                             if "network" in key:
                                 network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key].to(weight_dtype)
-                    unwrapped_model = accelerator.unwrap_model(models[-1])
-                    network_state_dict.update({
-                        f"control_mask_adapter.{k}": v.detach().cpu()
-                        for k, v in unwrapped_model.control_mask_adapter.state_dict().items()
-                    })
+                    if not args.control_mask_gt_endpoints:
+                        unwrapped_model = accelerator.unwrap_model(models[-1])
+                        network_state_dict.update({
+                            f"control_mask_adapter.{k}": v.detach().cpu()
+                            for k, v in unwrapped_model.control_mask_adapter.state_dict().items()
+                        })
                     save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt"})
 
                     with open(os.path.join(output_dir, "sampler_pos_start.pkl"), 'wb') as file:
@@ -1262,11 +1278,12 @@ def main():
                         for key in accelerate_state_dict:
                             if "network" in key:
                                 network_state_dict[key.replace("network.", "")] = accelerate_state_dict[key].to(weight_dtype)
-                    unwrapped_model = accelerator.unwrap_model(models[-1])
-                    network_state_dict.update({
-                        f"control_mask_adapter.{k}": v.detach().cpu()
-                        for k, v in unwrapped_model.control_mask_adapter.state_dict().items()
-                    })
+                    if not args.control_mask_gt_endpoints:
+                        unwrapped_model = accelerator.unwrap_model(models[-1])
+                        network_state_dict.update({
+                            f"control_mask_adapter.{k}": v.detach().cpu()
+                            for k, v in unwrapped_model.control_mask_adapter.state_dict().items()
+                        })
                     save_file(network_state_dict, safetensor_save_path, metadata={"format": "pt"})
 
                     if not args.use_deepspeed:
@@ -1330,13 +1347,14 @@ def main():
         logging.info("Add network parameters")
         trainable_params = list(filter(lambda p: p.requires_grad, network.parameters()))
         trainable_params_optim = network.prepare_optimizer_params(args.learning_rate / 2, args.learning_rate, args.learning_rate)
-        # The control-mask adapter is outside the LoRA network and must be optimized directly.
-        control_mask_adapter_params = list(
-            filter(lambda p: p.requires_grad, transformer3d.control_mask_adapter.parameters())
-        )
-        trainable_params.extend(control_mask_adapter_params)
-        trainable_params_optim.append({'params': control_mask_adapter_params, 'lr': args.learning_rate})
-        logging.info(f"Added {len(control_mask_adapter_params)} control-mask adapter parameters")
+        if not args.control_mask_gt_endpoints:
+            # The control-mask adapter is outside the LoRA network and must be optimized directly.
+            control_mask_adapter_params = list(
+                filter(lambda p: p.requires_grad, transformer3d.control_mask_adapter.parameters())
+            )
+            trainable_params.extend(control_mask_adapter_params)
+            trainable_params_optim.append({'params': control_mask_adapter_params, 'lr': args.learning_rate})
+            logging.info(f"Added {len(control_mask_adapter_params)} control-mask adapter parameters")
 
     if args.use_came:
         optimizer = optimizer_cls(
@@ -1711,7 +1729,13 @@ def main():
                     new_examples["clip_pixel_values"].append(clip_pixel_values)
 
                     if args.add_inpaint_info:
-                        mask = get_random_mask(new_examples["pixel_values"][-1].size())
+                        if args.control_mask_gt_endpoints:
+                            _, endpoint_mask = make_endpoint_condition(
+                                new_examples["pixel_values"][-1].permute(1, 0, 2, 3).unsqueeze(0)
+                            )
+                            mask = endpoint_mask[0].permute(1, 0, 2, 3)
+                        else:
+                            mask = get_random_mask(new_examples["pixel_values"][-1].size())
                         mask_pixel_values = new_examples["pixel_values"][-1] * (1 - mask) 
                         # Wan 2.1 use 0 for masked pixels
                         # + torch.ones_like(new_examples["pixel_values"][-1]) * -1 * mask
@@ -2199,16 +2223,24 @@ def main():
                     if not args.enable_text_encoder_in_dataloader:
                         text_encoder.to("cpu")
 
+                if args.control_mask_gt_endpoints:
+                    # Use current sampled/truncated endpoints and zero hidden pixels
+                    # after normalization, exactly as the inference video+mask path.
+                    endpoint_video, endpoint_mask = make_endpoint_condition(
+                        rearrange(pixel_values, "b f c h w -> b c f h w")
+                    )
+                    mask_pixel_values = rearrange(endpoint_video, "b c f h w -> b f c h w")
+
                 with torch.no_grad():
                     # This way is quicker when batch grows up
-                    def _batch_encode_vae(pixel_values):
+                    def _batch_encode_vae(pixel_values, use_mode=False):
                         pixel_values = rearrange(pixel_values, "b f c h w -> b c f h w")
                         bs = args.vae_mini_batch
                         new_pixel_values = []
                         for i in range(0, pixel_values.shape[0], bs):
                             pixel_values_bs = pixel_values[i : i + bs]
                             pixel_values_bs = vae.encode(pixel_values_bs)[0]
-                            pixel_values_bs = pixel_values_bs.sample()
+                            pixel_values_bs = pixel_values_bs.mode() if use_mode else pixel_values_bs.sample()
                             new_pixel_values.append(pixel_values_bs)
                         return torch.cat(new_pixel_values, dim = 0)
                     if vae_stream_1 is not None:
@@ -2219,10 +2251,19 @@ def main():
                         latents = _batch_encode_vae(pixel_values)
 
                     if args.train_mode != "control_camera_ref":
-                        control_latents = _batch_encode_vae(control_pixel_values)
+                        control_latents = _batch_encode_vae(
+                            control_pixel_values, use_mode=args.control_mask_gt_endpoints)
                         
                         # Process control mask the same way as inpaint mask (4 channels)
                         control_mask = batch["control_mask"].to(accelerator.device, dtype=weight_dtype)  # [B, F, 1, H, W]
+                        if args.control_mask_gt_endpoints:
+                            if pixel_values.shape[0] % control_mask.shape[0]:
+                                raise ValueError("Control coverage batch does not match GT batch")
+                            control_mask = control_mask.repeat(
+                                pixel_values.shape[0] // control_mask.shape[0], 1, 1, 1, 1
+                            )[:, :control_pixel_values.shape[1]]
+                            if control_mask.shape[1] != control_pixel_values.shape[1]:
+                                raise ValueError("Control coverage frame count does not match control video")
                         # Dataset masks may be uint8 0..255; use binary values in [0, 1].
                         if control_mask.numel() > 0 and control_mask.max() > 1:
                             control_mask = control_mask / 255.0
@@ -2240,7 +2281,7 @@ def main():
                         control_mask = control_mask.transpose(1, 2)
                         # Resize to latent resolution
                         control_mask = resize_mask(control_mask, control_latents)
-                        # Concat control mask with control latents: [B, 16+4, T, H, W]
+                        # Pack direct control48 + coverage4; keep spatial/temporal alignment.
                         control_latents = torch.cat([control_latents, control_mask], dim=1)
                         
                         # Make control latents to zero
@@ -2267,7 +2308,7 @@ def main():
                         control_camera_latents = control_camera_latents.view(control_camera_latents.shape[0], control_camera_latents.shape[1], control_camera_latents.shape[2] * 4, control_camera_latents.shape[4], control_camera_latents.shape[5])
                         control_camera_latents = control_camera_latents.transpose(1, 2)
                             
-                    if args.train_mode != "control":
+                    if args.train_mode != "control" and not args.control_mask_gt_endpoints:
                         ref_latents = _batch_encode_vae(ref_pixel_values)
                         if args.add_full_ref_image_in_self_attention:
                             full_ref = ref_latents[:, :, 0].clone()
@@ -2295,7 +2336,15 @@ def main():
                                 if clip_idx[bs_index] == 0 or zero_init_full_ref_conv_in:
                                     full_ref[bs_index] = full_ref[bs_index] * 0
 
-                    if args.add_inpaint_info:
+                    if args.control_mask_gt_endpoints:
+                        # Whole masked endpoint video -> posterior mode, just like
+                        # pipeline.prepare_mask_latents; never tile single-frame latents.
+                        inpaint_latents = _batch_encode_vae(mask_pixel_values, use_mode=True)
+                        # Keep the existing Wan5B first-latent anchor/timestep behavior.
+                        # GT availability controls anchoring, coverage never does.
+                        mask_conditions = torch.ones_like(latents[:, :1])
+                        mask_conditions[:, :, :1] = 0
+                    elif args.add_inpaint_info:
                         t2v_flag = [(_mask == 1).all() for _mask in mask]
                         new_t2v_flag = []
                         for _mask in t2v_flag:
@@ -2325,7 +2374,11 @@ def main():
                     else:
                         inpaint_latents = None
 
-                    if control_latents is None:
+                    if args.control_mask_gt_endpoints:
+                        control_latents = merge_direct_control_condition(
+                            control_latents, inpaint_latents
+                        )
+                    elif control_latents is None:
                         if inpaint_latents is None:
                             control_latents = ref_latents_conv_in
                         else:
@@ -2426,6 +2479,9 @@ def main():
                     else:
                         timesteps = mask_conditions.new_ones(mask_conditions_bs, seq_len) * timesteps[:, None,]
 
+                if args.control_mask_gt_endpoints and noisy_latents.shape[1] + control_latents.shape[1] != 148:
+                    raise ValueError("Endpoint experiment must feed exactly 148 patch input channels")
+
                 # Predict the noise residual
                 with torch.cuda.amp.autocast(dtype=weight_dtype), torch.cuda.device(device=accelerator.device):
                     noise_pred = transformer3d(
@@ -2522,16 +2578,18 @@ def main():
                                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                                 network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(transformer3d))
                                 # Include patch_embedding weights
-                                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
-                                    network_state_dict[f"control_mask_adapter.{k}"] = v
+                                if not args.control_mask_gt_endpoints:
+                                    for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                                        network_state_dict[f"control_mask_adapter.{k}"] = v
                                 save_model(safetensor_save_path, network_state_dict)
                                 logger.info(f"Saved safetensor to {safetensor_save_path}")
                             else:
                                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                                 network_state_dict = accelerator.unwrap_model(network).state_dict()
                                 # Include patch_embedding weights
-                                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
-                                    network_state_dict[f"control_mask_adapter.{k}"] = v
+                                if not args.control_mask_gt_endpoints:
+                                    for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                                        network_state_dict[f"control_mask_adapter.{k}"] = v
                                 save_model(safetensor_save_path, network_state_dict)
                                 logger.info(f"Saved safetensor to {safetensor_save_path}")
                         else:
@@ -2586,16 +2644,18 @@ def main():
                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                 network_state_dict = get_peft_model_state_dict(accelerator.unwrap_model(transformer3d))
                 # Include patch_embedding weights
-                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
-                    network_state_dict[f"control_mask_adapter.{k}"] = v
+                if not args.control_mask_gt_endpoints:
+                    for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                        network_state_dict[f"control_mask_adapter.{k}"] = v
                 save_model(safetensor_save_path, network_state_dict)
                 logger.info(f"Saved safetensor to {safetensor_save_path}")
             else:
                 safetensor_save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}.safetensors")
                 network_state_dict = accelerator.unwrap_model(network).state_dict()
                 # Include patch_embedding weights
-                for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
-                    network_state_dict[f"control_mask_adapter.{k}"] = v
+                if not args.control_mask_gt_endpoints:
+                    for k, v in accelerator.unwrap_model(transformer3d).control_mask_adapter.state_dict().items():
+                        network_state_dict[f"control_mask_adapter.{k}"] = v
                 save_model(safetensor_save_path, network_state_dict)
                 logger.info(f"Saved safetensor to {safetensor_save_path}")
         else:
@@ -2608,3 +2668,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

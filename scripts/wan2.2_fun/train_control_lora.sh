@@ -1,10 +1,10 @@
-export MODEL_NAME="/mnt/DataPart/jianghongda/VideoX-Fun/models/Diffusion_Transformer/Wan2.2-Fun-5B-Control"
+export MODEL_NAME="/mnt/DataPart/jianghongda/Models/Diffusion_Transformer/Wan2.2-Fun-5B-Control"
 export DATASET_NAME="/mnt/DataPart/jianghongda/dataset/livephoto"
-export DATASET_META_NAME="/mnt/DataPart/jianghongda/VideoX-Fun-dev/VideoX-Fun-Control-mask-adapter/datasets"
+export DATASET_META_NAME="/mnt/DataPart/jianghongda/VideoX-Fun-dev/VideoX-Fun-Control-mask-adapter/datasets/dataset_single.json"
 export TOKENIZERS_PARALLELISM=false
 NCCL_DEBUG=INFO
 
-accelerate launch --gpu-ids 2,3 --num_processes=2 --mixed_precision="bf16" --main_process_port=29501 scripts/wan2.2_fun/train_control_lora.py \
+accelerate launch --gpu-ids 4,5,6,7 --num_processes=4 --mixed_precision="bf16" --main_process_port=29501 scripts/wan2.2_fun/train_control_lora.py \
   --config_path="config/wan2.2/wan_civitai_5b.yaml" \
   --pretrained_model_name_or_path=$MODEL_NAME \
   --train_data_dir=$DATASET_NAME \
@@ -25,7 +25,7 @@ accelerate launch --gpu-ids 2,3 --num_processes=2 --mixed_precision="bf16" --mai
   --validation_n_frames=81 \
   --learning_rate=1e-04 \
   --seed=42 \
-  --output_dir="output_dir_wan2.2_fun_control_lora" \
+  --output_dir="output_dir_wan2.2_fun_control_mask_gt_endpoints" \
   --gradient_checkpointing \
   --mixed_precision="bf16" \
   --adam_weight_decay=3e-2 \
@@ -37,9 +37,9 @@ accelerate launch --gpu-ids 2,3 --num_processes=2 --mixed_precision="bf16" --mai
   --enable_bucket \
   --uniform_sampling \
   --train_mode="control_ref" \
-  --control_ref_image="random" \
+  --control_ref_image="first_frame" \
   --add_inpaint_info \
-  --add_full_ref_image_in_self_attention \
+  --control_mask_gt_endpoints \
   --boundary_type="full" \
   --rank=64 \
   --network_alpha=32 \
