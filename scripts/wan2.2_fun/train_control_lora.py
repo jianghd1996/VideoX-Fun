@@ -397,9 +397,23 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                     control_video_for_concat = torch.flip(control_video_for_concat, [2])
                     control_mask_video_3ch = torch.flip(control_mask_video_3ch, [2])
 
-                # Use the exact first GT frame from this aligned (and possibly reversed)
-                # validation clip for both reference-conditioning paths.
-                validation_ref_image = gt_video_for_concat[:, :, :1].clone()
+                # Match examples/wan2.2_fun/predict_v2v_control_5b.py:
+                # build an aligned appearance video with known GT endpoints.
+                # Extract endpoints after shared temporal sampling and reversal.
+                validation_start_image = Image.fromarray(
+                    (gt_video_for_concat[0, :, 0].permute(1, 2, 0).cpu().numpy() * 255)
+                    .round().clip(0, 255).astype(np.uint8)
+                )
+                validation_end_image = Image.fromarray(
+                    (gt_video_for_concat[0, :, -1].permute(1, 2, 0).cpu().numpy() * 255)
+                    .round().clip(0, 255).astype(np.uint8)
+                )
+                inpaint_video, inpaint_video_mask, _ = get_image_to_video_latent(
+                    [validation_start_image],
+                    [validation_end_image],
+                    video_length=video_length,
+                    sample_size=(target_h, target_w),
+                )
                 input_video = control_video_for_concat
                 control_mask_video_3ch = control_mask_video_3ch.to(
                     input_video.device, dtype=input_video.dtype
@@ -415,8 +429,8 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                     generator   = generator,
                     control_video   = input_video,
                     control_mask    = control_mask_for_pipeline,
-                    start_image     = validation_ref_image,
-                    ref_image       = validation_ref_image,
+                    video           = inpaint_video,
+                    mask_video      = inpaint_video_mask,
                     num_inference_steps = 8,
                     guidance_scale      = 4.5,
                     boundary            = config['transformer_additional_kwargs'].get('boundary', 0.900)
