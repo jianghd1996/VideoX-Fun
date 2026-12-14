@@ -444,8 +444,26 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                 control_mask_video_3ch = control_mask_video_3ch.to(sample.device, dtype=sample.dtype)
                 sample = sample.clamp(0, 1)
 
-                # 4-panel concat: GT | Control | Mask | Generated
-                concat_video = torch.cat([gt_video_for_concat, control_video_for_concat, control_mask_video_3ch, sample], dim=0)
+                # Show the actual normalized-and-masked VAE input in RGB [0, 1].
+                # Raw inpaint_video repeats the first frame inside; those pixels
+                # are hidden by mask_video before encoding and must display gray.
+                inpaint_mask_for_concat = (
+                    inpaint_video_mask.to(sample.device, dtype=sample.dtype) / 255.0
+                ).clamp(0, 1)
+                inpaint_gt_for_concat = (
+                    inpaint_video.to(sample.device, dtype=sample.dtype)
+                    * (1 - inpaint_mask_for_concat)
+                    + 0.5 * inpaint_mask_for_concat
+                ).clamp(0, 1)
+
+                # 5-panel concat: GT | Control | Coverage Mask | Inpaint GT | Generated
+                concat_video = torch.cat([
+                    gt_video_for_concat,
+                    control_video_for_concat,
+                    control_mask_video_3ch,
+                    inpaint_gt_for_concat,
+                    sample,
+                ], dim=0)
 
                 os.makedirs(os.path.join(args.output_dir, "sample"), exist_ok=True)
                 save_videos_grid(
@@ -454,7 +472,7 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
                         args.output_dir, 
                         f"sample/sample-{global_step}-rank{accelerator.process_index}-idx{data_idx}.mp4"
                     ),
-                    n_rows=4
+                    n_rows=5
                 )
                 
                 sampled_count += 1
