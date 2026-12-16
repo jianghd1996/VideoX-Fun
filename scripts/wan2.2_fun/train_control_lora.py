@@ -17,6 +17,7 @@
 
 import argparse
 import gc
+import json
 import logging
 import math
 import os
@@ -74,7 +75,10 @@ from videox_fun.models import (AutoencoderKLWan, AutoencoderKLWan3_8,
                                WanT5EncoderModel)
 from videox_fun.pipeline import Wan2_2FunControlPipeline
 from videox_fun.utils.control_mask_conditioning import (
-    make_endpoint_condition, merge_direct_control_condition)
+    make_endpoint_condition, merge_direct_control_condition,
+    apply_control_random_mask, control_mask_seed)
+from videox_fun.utils.control_validation import iter_endpoint_validation_cases
+from videox_fun.utils.lora_resume import restore_peft_lora
 from videox_fun.utils.discrete_sampler import DiscreteSampling
 from videox_fun.utils.lora_utils import (create_network, merge_lora,
                                          unmerge_lora)
@@ -197,7 +201,7 @@ def load_patch_embedding(transformer3d, state_dict):
         return True
     return False
 
-def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, config, accelerator, weight_dtype, global_step, train_dataset):
+def _legacy_log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, config, accelerator, weight_dtype, global_step, train_dataset):
     import cv2
     try:
         is_deepspeed = type(transformer3d).__name__ == 'DeepSpeedEngine'
@@ -500,6 +504,138 @@ def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, c
         transformer3d.to(accelerator.device, dtype=weight_dtype)
         if not args.enable_text_encoder_in_dataloader:
             text_encoder.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
+
+
+def log_validation(vae, text_encoder, tokenizer, transformer3d, network, args, config,
+                   accelerator, weight_dtype, global_step, train_dataset):
+    if not args.external_validation_dir:
+        return _legacy_log_validation(vae, text_encoder, tokenizer, transformer3d,
+                                      network, args, config, accelerator, weight_dtype,
+                                      global_step, train_dataset)
+    if getattr(args, "_last_paired_validation_step", None) == global_step:
+        return
+    args._last_paired_validation_step = global_step
+    # DDP can validate the unwrapped local model on rank0. Sharded models need
+    # every rank to take the same forwards; only rank0 writes their shared cases.
+    sharded = args.use_deepspeed or args.use_fsdp
+    accelerator.wait_for_everyone()
+    if not sharded and not accelerator.is_main_process:
+        accelerator.wait_for_everyone()
+        return
+    was_training = transformer3d.training
+    is_deepspeed = type(transformer3d).__name__ == 'DeepSpeedEngine'
+    origin_config = transformer3d.config if is_deepspeed else None
+    pipeline = None
+    try:
+        transformer3d.eval()
+        if is_deepspeed:
+            transformer3d.config = accelerator.unwrap_model(transformer3d).config
+        with torch.no_grad(), torch.cuda.amp.autocast(dtype=weight_dtype), torch.cuda.device(device=accelerator.device):
+            scheduler = FlowMatchEulerDiscreteScheduler(
+                **filter_kwargs(FlowMatchEulerDiscreteScheduler, OmegaConf.to_container(config['scheduler_kwargs']))
+            )
+            if args.boundary_type == "full":
+                transformer3d_1 = accelerator.unwrap_model(transformer3d) if type(transformer3d).__name__ == 'DistributedDataParallel' else transformer3d
+                transformer3d_2 = None
+            else:
+                if args.boundary_type == "low":
+                    transformer3d_1 = accelerator.unwrap_model(transformer3d) if type(transformer3d).__name__ == 'DistributedDataParallel' else transformer3d
+                    
+                    sub_path = config['transformer_additional_kwargs'].get('transformer_high_noise_model_subpath', 'transformer')
+                    transformer3d_2 = Wan2_2Transformer3DModel.from_pretrained(
+                        os.path.join(args.pretrained_model_name_or_path, sub_path),
+                        transformer_additional_kwargs=OmegaConf.to_container(config['transformer_additional_kwargs']),
+                    ).to(weight_dtype)
+                    
+                else:
+                    sub_path = config['transformer_additional_kwargs'].get('transformer_low_noise_model_subpath', 'transformer')
+                    transformer3d_1 = Wan2_2Transformer3DModel.from_pretrained(
+                        os.path.join(args.pretrained_model_name_or_path, sub_path),
+                        transformer_additional_kwargs=OmegaConf.to_container(config['transformer_additional_kwargs']),
+                    ).to(weight_dtype)
+
+                    transformer3d_2 = accelerator.unwrap_model(transformer3d) if type(transformer3d).__name__ == 'DistributedDataParallel' else transformer3d
+
+            pipeline = Wan2_2FunControlPipeline(
+                vae=vae, 
+                text_encoder=text_encoder,
+                tokenizer=tokenizer,
+                transformer=transformer3d_1,
+                transformer_2=transformer3d_2,
+                scheduler=scheduler,
+            )
+            pipeline = pipeline.to(accelerator.device)
+            frame_ratio = vae.config.temporal_compression_ratio
+            frames = (args.validation_n_frames - 1) // frame_ratio * frame_ratio + 1
+            spatial_ratio = vae.config.spatial_compression_ratio
+            align = (spatial_ratio * pipeline.transformer.config.patch_size[1],
+                     spatial_ratio * pipeline.transformer.config.patch_size[2])
+            seed = (args.seed if args.seed is not None else 42) + global_step
+            cases = iter_endpoint_validation_cases(
+                train_dataset, args.external_validation_dir, frames,
+                args.validation_sample_height, align, seed, logger)
+            for ordinal, case in enumerate(cases):
+                case_seed = seed + ordinal * 1009
+                height, width = case["control"].shape[-2:]
+                removed = 0.0
+                if args.validation_control_random_mask:
+                    with control_mask_seed(case_seed):
+                        case["control"], case["coverage"], removed = apply_control_random_mask(
+                            case["control"], case["coverage"], get_random_mask,
+                            probability=args.control_random_mask_prob, normalized_rgb=False)
+                inpaint_video, inpaint_mask, _ = get_image_to_video_latent(
+                    [case["start"]], [case["end"]], video_length=frames,
+                    sample_size=(height, width))
+                logger.info(f'Validation {case["split"]}/{case["name"]}: seed={case_seed}, '
+                            f'reversed={case["reversed"]}, control removal={removed:.1%}')
+                sample = pipeline(
+                    case["prompt"], num_frames=frames, height=height, width=width,
+                    negative_prompt="色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+                    generator=torch.Generator(device=accelerator.device).manual_seed(case_seed),
+                    control_video=case["control"], control_mask=case["coverage"],
+                    video=inpaint_video, mask_video=inpaint_mask,
+                    control_mask_gt_endpoints=True, num_inference_steps=8, guidance_scale=4.5,
+                    boundary=config['transformer_additional_kwargs'].get('boundary', 0.900),
+                ).videos.clamp(0, 1)
+                if accelerator.is_main_process:
+                    # Only train cases have full GT. Never label a render as GT.
+                    panels, panel_names = [], []
+                    def panel(value, name):
+                        panels.append(value.to(sample.device, dtype=sample.dtype))
+                        panel_names.append(name)
+                    if case["gt"] is not None:
+                        panel(case["gt"], "GT")
+                    panel(case["control"], "Control (after augmentation)")
+                    panel(case["coverage"].expand(-1, 3, -1, -1, -1), "Coverage (after augmentation)")
+                    known = 1 - inpaint_mask / 255.0
+                    panel(inpaint_video * known + 0.5 * (1 - known), "Inpaint GT endpoints")
+                    panel(sample, "Generated")
+                    sample_dir = os.path.join(args.output_dir, "sample")
+                    os.makedirs(sample_dir, exist_ok=True)
+                    prefix = os.path.join(sample_dir, f'sample-{global_step}-{case["split"]}-{case["name"]}')
+                    save_videos_grid(torch.cat(panels, dim=0), prefix + ".mp4", n_rows=len(panels))
+                    metadata = dict(split=case["split"], case=case["name"], source=case["source"],
+                                    seed=case_seed, reversed=case["reversed"], frames=frames,
+                                    prompt=case["prompt"], panels=panel_names,
+                                    control_removed_fraction=removed, has_full_gt=case["gt"] is not None)
+                    with open(prefix + ".json", "w", encoding="utf-8") as handle:
+                        json.dump(metadata, handle, ensure_ascii=False, indent=2)
+                    del panels, known, panel
+                del case, sample, inpaint_video, inpaint_mask
+    except Exception:
+        logger.exception("Paired train/external validation failed")
+    finally:
+        if is_deepspeed:
+            transformer3d.config = origin_config
+        del pipeline
+        gc.collect()
+        torch.cuda.empty_cache()
+        vae.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
+        transformer3d.to(accelerator.device, dtype=weight_dtype)
+        transformer3d.train(was_training)
+        if not args.enable_text_encoder_in_dataloader:
+            text_encoder.to(accelerator.device if not args.low_vram else "cpu", dtype=weight_dtype)
+        accelerator.wait_for_everyone()
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Simple example of a training script.")
@@ -997,7 +1133,18 @@ def parse_args():
         "--control_mask_gt_endpoints", action="store_true",
         help="Direct control48 + coverage4 + full-video VAE GT endpoints48; no CNN adapter.",
     )
+    parser.add_argument("--external_validation_dir", type=str, default=None)
+    parser.add_argument("--validation_sample_height", type=int, default=960)
+    parser.add_argument("--control_random_mask_prob", type=float, default=0.0,
+                        help="Probability of applying existing random masks to control RGB and coverage")
+    parser.add_argument("--validation_control_random_mask", action="store_true")
     args = parser.parse_args()
+    if not 0 <= args.control_random_mask_prob <= 1:
+        parser.error("--control_random_mask_prob must be in [0,1]")
+    if args.validation_sample_height < 32:
+        parser.error("--validation_sample_height must be >= 32")
+    if (args.external_validation_dir or args.control_random_mask_prob) and not args.control_mask_gt_endpoints:
+        parser.error("External validation / control augmentation requires --control_mask_gt_endpoints")
     if args.control_mask_gt_endpoints:
         if args.train_mode != "control_ref" or not args.add_inpaint_info:
             parser.error("--control_mask_gt_endpoints requires control_ref and --add_inpaint_info")
@@ -1959,7 +2106,9 @@ def main():
                 # Load LoRA state dict
                 if args.use_peft_lora:
                     # Load into transformer3d directly for peft_lora
-                    m, u = accelerator.unwrap_model(transformer3d).load_state_dict(lora_state_dict, strict=False)
+                    m, u = restore_peft_lora(
+                        accelerator.unwrap_model(transformer3d), lora_state_dict)
+                    logger.info("Restored PEFT LoRA with adapter-name key mapping")
                 else:
                     # Load into network for kohya-style
                     m, u = accelerator.unwrap_model(network).load_state_dict(lora_state_dict, strict=False)
@@ -2269,9 +2418,7 @@ def main():
                         latents = _batch_encode_vae(pixel_values)
 
                     if args.train_mode != "control_camera_ref":
-                        control_latents = _batch_encode_vae(
-                            control_pixel_values, use_mode=args.control_mask_gt_endpoints)
-                        
+                        # Control augmentation happens before VAE encoding.
                         # Process control mask the same way as inpaint mask (4 channels)
                         control_mask = batch["control_mask"].to(accelerator.device, dtype=weight_dtype)  # [B, F, 1, H, W]
                         if args.control_mask_gt_endpoints:
@@ -2286,6 +2433,15 @@ def main():
                         if control_mask.numel() > 0 and control_mask.max() > 1:
                             control_mask = control_mask / 255.0
                         control_mask = rearrange(control_mask, "b f c h w -> b c f h w")  # [B, 1, F, H, W]
+                        if args.control_random_mask_prob:
+                            augmented_control, control_mask, _ = apply_control_random_mask(
+                                rearrange(control_pixel_values, "b f c h w -> b c f h w"),
+                                control_mask, get_random_mask,
+                                probability=args.control_random_mask_prob, normalized_rgb=True,
+                            )
+                            control_pixel_values = rearrange(augmented_control, "b c f h w -> b f c h w")
+                        control_latents = _batch_encode_vae(
+                            control_pixel_values, use_mode=args.control_mask_gt_endpoints)
                         # Repeat first frame 4 times to align with VAE temporal compression
                         control_mask = torch.concat(
                             [
@@ -2686,4 +2842,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

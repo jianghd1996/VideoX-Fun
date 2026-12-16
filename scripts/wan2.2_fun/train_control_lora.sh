@@ -1,3 +1,4 @@
+# To warm-start, add --resume_from_checkpoint="/absolute/path/checkpoint-N.safetensors" below.
 export MODEL_NAME="/mnt/DataPart/jianghongda/Models/Diffusion_Transformer/Wan2.2-Fun-5B-Control"
 export DATASET_NAME="/mnt/DataPart/jianghongda/dataset/livephoto"
 export DATASET_META_NAME="/mnt/DataPart/jianghongda/VideoX-Fun-dev/VideoX-Fun-Control-mask-adapter/datasets/dataset_single.json"
@@ -21,11 +22,13 @@ accelerate launch --gpu-ids 4,5,6,7 --num_processes=4 --mixed_precision="bf16" -
   --num_train_epochs=100 \
   --checkpointing_steps=500 \
   --validation_steps=500 \
-  --validation_samples_per_gpu=2 \
+  --external_validation_dir="/mnt/DataPart/jianghongda/VideoX-Fun-dev/test_data/B007_物_3images" \
+  --control_random_mask_prob=0.5 \
+  --validation_control_random_mask \
   --validation_n_frames=81 \
-  --learning_rate=1e-04 \
+  --learning_rate=2e-05 \
   --seed=42 \
-  --output_dir="output_dir_wan2.2_fun_control_mask_gt_endpoints" \
+  --output_dir="output_dir_wan2.2_fun_control_mask_gt_endpoints_aug" \
   --gradient_checkpointing \
   --mixed_precision="bf16" \
   --adam_weight_decay=3e-2 \
@@ -46,3 +49,4 @@ accelerate launch --gpu-ids 4,5,6,7 --num_processes=4 --mixed_precision="bf16" -
   --target_name="q,k,v,ffn.0,ffn.2" \
   --use_peft_lora \
   --low_vram
+
