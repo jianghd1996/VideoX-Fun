@@ -1,11 +1,10 @@
-# To warm-start, add --resume_from_checkpoint="/absolute/path/checkpoint-N.safetensors" below.
 export MODEL_NAME="/mnt/DataPart/jianghongda/Models/Diffusion_Transformer/Wan2.2-Fun-5B-Control"
 export DATASET_NAME="/mnt/DataPart/jianghongda/dataset/livephoto"
 export DATASET_META_NAME="/mnt/DataPart/jianghongda/VideoX-Fun-dev/VideoX-Fun-Control-mask-adapter/datasets/dataset_single.json"
 export TOKENIZERS_PARALLELISM=false
 NCCL_DEBUG=INFO
 
-accelerate launch --gpu-ids 4,5,6,7 --num_processes=4 --mixed_precision="bf16" --main_process_port=29501 scripts/wan2.2_fun/train_control_lora.py \
+accelerate launch --gpu-ids 6,7 --num_processes=2 --mixed_precision="bf16" --main_process_port=29501 scripts/wan2.2_fun/train_control_lora.py \
   --config_path="config/wan2.2/wan_civitai_5b.yaml" \
   --pretrained_model_name_or_path=$MODEL_NAME \
   --train_data_dir=$DATASET_NAME \
@@ -27,8 +26,9 @@ accelerate launch --gpu-ids 4,5,6,7 --num_processes=4 --mixed_precision="bf16" -
   --validation_control_random_mask \
   --validation_n_frames=81 \
   --learning_rate=2e-05 \
-  --seed=42 \
+  --seed=41 \
   --output_dir="output_dir_wan2.2_fun_control_mask_gt_endpoints_aug" \
+  --resume_from_checkpoint="output_dir_wan2.2_fun_control_mask_gt_endpoints/checkpoint-6000.safetensors" \
   --gradient_checkpointing \
   --mixed_precision="bf16" \
   --adam_weight_decay=3e-2 \
