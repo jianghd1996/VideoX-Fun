@@ -9,7 +9,7 @@ Based on `experiment/control-mask-gt-endpoints`. The 148-channel input remains:
 
 Run `sh scripts/wan2.2_fun/train_control_lora.sh`.
 
-- GPUs: 4,5,6,7, four processes; existing model/data paths are retained.
+- GPUs: 6,7, two processes; existing model/data paths are retained.
 - `--control_random_mask_prob=0.5`: use the existing `get_random_mask` sampler
   on each selected control clip. It includes spatial holes, missing frames,
   first/last-conditioned patterns and fully missing control.
@@ -24,10 +24,10 @@ Run `sh scripts/wan2.2_fun/train_control_lora.sh`.
 - Output: `output_dir_wan2.2_fun_control_mask_gt_endpoints_aug`.
 - Learning rate: `2e-5`, intended for continuation from the previous endpoint LoRA.
 
-To continue from that LoRA, add the actual checkpoint path to the launch args:
+The script resumes from the existing endpoint LoRA at step6000 (seed41); change this path if needed:
 
 ```bash
-  --resume_from_checkpoint="/absolute/path/checkpoint-6500.safetensors" \
+  --resume_from_checkpoint="output_dir_wan2.2_fun_control_mask_gt_endpoints/checkpoint-6000.safetensors" \
 ```
 
 PEFT resume uses PEFT's official state-dict key mapping and checks all LoRA keys
